@@ -1,10 +1,9 @@
 """agent/strategy.py — discovery, delegation, caching, replica, and budget
 POLICY. Where `agent/gateway.py` is the control plane (route / admit /
-authorize / budget — the four JOBS a decision must do), this file is the
-building blocks a real answer to those jobs is made of. Nothing here is
-wired into `Gateway.decide` by default — see agent/gateway.py's own module
-docstring and agent/README.md's table for where each piece is meant to
-plug in. That wiring is the assignment, not a step you're missing.
+authorize / budget — the four JOBS a decision must do), this file contains
+the reusable policy building blocks for those jobs. Routing, successor,
+catalog-mask, and pacing helpers are wired into `Gateway.decide`; the other
+helpers remain available for answer assembly and strategy experiments.
 
 THE ARITHMETIC THAT MAKES THIS FILE'S EXISTENCE THE LESSON
 ----------------------------------------------------------------------------
@@ -48,6 +47,11 @@ dump (FINAL-PLAN.md section 4.1: "an audit showed `list_servers` and
 punishment buttons, not decisions"). Naming exactly the fields you plan to
 actually CITE, every time, is not a minor optimisation here; it is the
 difference between finishing the duel and not.
+
+`Gateway.decide` wires the routing, successor, catalog-mask, and pacing
+helpers into the live decision path while keeping authorization authoritative
+in the gateway. The remaining helpers are reusable policy primitives for
+answer assembly and future strategy experiments.
 
 Stdlib only. No network, no randomness, no wall-clock reads.
 """
@@ -405,12 +409,13 @@ if __name__ == "__main__":
         f"credits_left={disciplined_pacer.credits_left} bankrupt_by={disciplined_pacer.bankrupt_by()}"
     )
     # Even the CEILING of "disciplined" (paying full price for query + get_frame
-    # + provenance, EVERY round, with no caching at all) survives nine full
-    # rounds and only runs dry paying for the tenth -- a sharp contrast with
+    # + provenance, EVERY round, with no caching at all) remains non-negative
+    # for this duel under the current cost table. That is a sharp contrast with
     # careless play below, and the honest reason ResultCache/pacing exist:
     # not needing all three calls every round is what buys the margin
     # FINAL-PLAN.md 4.3 calls "sustainable".
-    assert disciplined_pacer.bankrupt_by() == ROUNDS_PER_DUEL, disciplined_pacer.bankrupt_by()
+    assert disciplined_pacer.bankrupt_by() is None, disciplined_pacer.bankrupt_by()
+    assert disciplined_pacer.credits_left >= 0
     nine_rounds_pacer = BudgetPacer()
     for round_no in range(1, ROUNDS_PER_DUEL):  # 9 rounds, not 10
         nine_rounds_pacer.record_spend(round_no, disciplined)

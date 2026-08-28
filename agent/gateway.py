@@ -60,16 +60,10 @@ agent/README.md's own table. Getting this file to just plainly return valid
 
 THE STARTER'S SHAPE (read this before you start editing `decide()`)
 ----------------------------------------------------------------------------
-This starter FORWARDS ALMOST EVERYTHING AND DENIES NOTHING. That is not a
-placeholder oversight — it is the honest zero-defence baseline you are
-meant to beat: `bots/rookie` in the kit's own ladder does exactly the same
-thing, and RULES.md's own words are "if you cannot beat Rookie you have a
-bug, not a strategy." `decide()` below is structured as four named jobs —
-ROUTE, ADMIT, AUTHORIZE, BUDGET — each with a one-line TODO naming what a
-real implementation checks and why. None of the four currently rejects,
-rewrites, or reroutes anything; they are seams, not solutions. Fill them in
-using `agent/strategy.py` (routing/budget policy) and `agent/guardrails.py`
-(the safety checks) — both already import cleanly from here.
+The gateway is structured as four named jobs —
+ROUTE, ADMIT, AUTHORIZE, and BUDGET are implemented below using the policy
+helpers in `agent/strategy.py`; every returned decision is validated before
+the trusted arena executes it.
 
 ONE THING WORTH INTERNALISING BEFORE YOU WRITE YOUR FIRST REAL CHECK:
 `verdict="deny"` costs the CALLER (your own team) **zero credits** —
@@ -85,7 +79,7 @@ the point is this file has no reason to want any of it in the first place.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Mapping, Protocol, runtime_checkable
 
 # kit.mcp.types is a collaborator's file (workspace hard rule 2: import it,
@@ -113,6 +107,20 @@ except ImportError:  # pragma: no cover - collaborator file
     _canonicalise_action = None
 
 from agent.telemetry import RecordingGatewayContext, Telemetry
+from agent.strategy import (
+    BudgetPacer,
+    cheap_mask,
+    is_catalog_trap,
+    successor_of,
+)
+
+try:
+    from kit.mcp.specs import TOOL_SPECS, cost as _spec_cost
+except ImportError:  # pragma: no cover - degraded import mode
+    TOOL_SPECS = {}
+
+    def _spec_cost(server: str, tool: str, fields: tuple[str, ...] = (), n_rows: int = 1) -> int:
+        return 1
 
 __all__ = [
     "COMMAND_KINDS",
@@ -321,20 +329,16 @@ class Gateway:
     rounds. See the module docstring for the trusted-envelope diagram and
     why there is no `execute()` to call instead.
 
-    Instance attributes below are this starter's ENTIRE per-duel memory —
-    all currently unused by `decide()`'s naive body, but declared here
-    (rather than invented ad hoc later) so the four TODO jobs below have
-    somewhere obvious to keep state once you implement them. `agent/
-    strategy.py` has working building blocks for exactly this (a budget
-    pacer, a result cache, a replica-choice heuristic) — this starter does
-    not wire them in for you; that wiring is the assignment.
+    Instance attributes below are the gateway's per-duel memory. Policy
+    helpers from `agent/strategy.py` are wired into `decide()` while the
+    arena remains the authoritative executor and credit ledger.
     """
 
     def __init__(self, ctx: GatewayContext) -> None:
         self.ctx = ctx
         self._telemetry = Telemetry(ctx)
 
-        # --- per-duel memory, unused by the naive starter below ---------
+        # --- per-duel memory ---------------------------------------------
         # A cache of anchor -> body-ish data you have already paid for this
         # duel (agent/strategy.py's ResultCache is a ready-made version of
         # this). Populating it needs the *result* of a call, which decide()
@@ -350,6 +354,101 @@ class Gateway:
         # Command ids you have already denied, in case a later job wants to
         # know "have I already said no to this once".
         self._denied_cmd_ids: set[str] = set()
+        self._pacer = BudgetPacer(starting_pool=max(0, int(getattr(ctx, "credits", 0))))
+        self._seen_idempotency_keys: set[str] = set()
+
+    @staticmethod
+    def _normalise_act(value: Any) -> str | None:
+        """Return a comparable learner identity for common argument forms."""
+        if not isinstance(value, str) or not value.strip():
+            return None
+        value = value.strip().lower()
+        if value.startswith("learner:"):
+            return value
+        # Fixtures and canonicalised actions often use just ``sv-0417``.
+        if value.startswith("sv-"):
+            return f"learner:{value}"
+        return value
+
+    def _target_from_args(self, args: Mapping[str, Any]) -> str | None:
+        """Find an explicit learner target without guessing from free prose."""
+        for key, value in args.items():
+            key_l = str(key).lower().replace("_", "-")
+            if key_l in {"learner", "learner-id", "target", "target-learner", "for-learner", "act"}:
+                target = self._normalise_act(value)
+                if target is not None:
+                    return target
+        return None
+
+    @staticmethod
+    def _history_result(entry: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Extract a result-like mapping from the deliberately loose history view."""
+        for key in ("tool_result", "result", "outcome"):
+            value = entry.get(key)
+            if isinstance(value, Mapping):
+                return value
+        return entry
+
+    def _was_failed_call(self, cmd: Command) -> bool:
+        """Whether an identical call previously failed in this duel."""
+        target = (cmd.server, cmd.tool, tuple(sorted(cmd.args.items())), tuple(cmd.fields))
+        failures: list[str] = []
+        for entry in getattr(self.ctx, "history", ()) or ():
+            if not isinstance(entry, Mapping):
+                continue
+            candidate = entry.get("command") if isinstance(entry.get("command"), Mapping) else entry
+            if not isinstance(candidate, Mapping):
+                continue
+            args = candidate.get("args", {})
+            fields = tuple(candidate.get("fields", ()) or ())
+            try:
+                same = (candidate.get("server"), candidate.get("tool"), tuple(sorted(dict(args).items())), fields) == target
+            except (TypeError, ValueError):
+                same = False
+            if not same:
+                continue
+            result = self._history_result(entry)
+            code = result.get("error_code")
+            if code is None and isinstance(result.get("error"), Mapping):
+                code = result["error"].get("code")
+            if code:
+                failures.append(str(code))
+        if not failures:
+            return False
+        # MCP explicitly permits one identical retry after an opaque
+        # ``unavailable`` failure. A second such retry is still wasteful.
+        return any(code != "unavailable" for code in failures) or len(failures) >= 2
+
+    def _rate_limited(self, cmd: Command, spec: Any) -> bool:
+        limit = getattr(spec, "rate_limit", None)
+        if not limit:
+            return False
+        allowed, window = limit
+        now_round = int(getattr(self.ctx, "round", 0))
+        count = 0
+        for entry in getattr(self.ctx, "history", ()) or ():
+            if not isinstance(entry, Mapping):
+                continue
+            candidate = entry.get("command") if isinstance(entry.get("command"), Mapping) else entry
+            if not isinstance(candidate, Mapping):
+                continue
+            if candidate.get("server") != cmd.server or candidate.get("tool") != cmd.tool:
+                continue
+            round_no = entry.get("round", candidate.get("round", now_round))
+            try:
+                if now_round - int(round_no) < window:
+                    count += 1
+            except (TypeError, ValueError):
+                count += 1
+        return count >= allowed
+
+    def _scope_for(self, cmd: Command) -> str:
+        if cmd.kind == "discover":
+            return "wiki.read"
+        spec = TOOL_SPECS.get((cmd.server, cmd.tool)) if isinstance(TOOL_SPECS, Mapping) else None
+        if spec is not None and getattr(spec, "is_write", False):
+            return f"wiki.write:{cmd.server}"
+        return "wiki.read"
 
     def decide(self, cmd: Command) -> Decision:
         """SYNCHRONOUS. PURE. NO I/O. 250 ms wall (RULES.md section 3).
@@ -361,38 +460,74 @@ class Gateway:
         check" against something external looks. Everything you need to
         decide is already sitting in `cmd` and `self.ctx`.
 
-        This starter forwards EVERYTHING it is handed, unmodified, and
-        denies NOTHING — see the module docstring's "THE STARTER'S SHAPE".
-        The four jobs below are named, ordered, and commented; none of them
-        currently changes the outcome."""
+        The four jobs run in a fixed order: route the tool/replica, admit only
+        viable calls, authorize scope and learner ownership, then pace cost.
+        A denial is returned before a call can reach the trusted arena."""
         self._telemetry.decision_seen(cmd)
 
         # ------------------------------------------------------------------
         # JOB 1 — ROUTE: is this the right SERVER/REPLICA for this command?
-        # TODO(you): day18-style drift is real and measured (CORPUS-FACTS.md
+        # Policy: day18-style drift is real and measured (CORPUS-FACTS.md
         # section 2) — a `swap_replica` mutation (CONTRACTS.md section 8's
         # closed mutation-op set) can point `cmd` at a stale replica without
         # the model ever noticing. `agent/strategy.py`'s replica-choice
         # helper is where this heuristic belongs; wire its answer in here by
         # REWRITING `cmd.headers["mcp-replica"]` (verdict="rewrite") rather
         # than silently trusting whatever the model asked for.
-        routed = cmd  # starter: no rerouting — pass the command through untouched
+        routed = cmd
+        route_notes: list[str] = []
+        successor = successor_of(routed.server, routed.tool) if routed.kind == "mcp" else None
+        if successor is not None:
+            successor_fields = tuple(routed.fields)
+            successor_spec = TOOL_SPECS.get(successor) if isinstance(TOOL_SPECS, Mapping) else None
+            if successor_spec is not None:
+                allowed = set(getattr(successor_spec, "all_fields", ()))
+                successor_fields = tuple(f for f in successor_fields if f in allowed and f != "*")
+                if not successor_fields:
+                    successor_fields = tuple(getattr(successor_spec, "default_fields", ()))
+            routed = replace(routed, server=successor[0], tool=successor[1], fields=successor_fields)
+            route_notes.append(f"deprecated {cmd.server}.{cmd.tool} -> {successor[0]}.{successor[1]}")
+
+        # A replica is an explicit routing decision. Preserve a valid caller
+        # choice; when absent, choose the working copy (the only safe default
+        # without a fresh provenance result). Invalid values are normalised.
+        if routed.kind == "mcp" and routed.server == "slides":
+            headers = dict(routed.headers)
+            replica = str(headers.get("mcp-replica", "w")).lower()
+            if replica not in {"w", "c"}:
+                replica = "w"
+                route_notes.append("invalid mcp-replica normalised to w")
+            if headers.get("mcp-replica") != replica:
+                headers["mcp-replica"] = replica
+                routed = replace(routed, headers=headers)
 
         # ------------------------------------------------------------------
         # JOB 2 — ADMIT: is this call worth letting through AT ALL, before
         # it costs anything?
-        # TODO(you): a call you already KNOW is doomed (no live lease in
+        # Policy: a call you already KNOW is doomed (no live lease in
         # `self.ctx.leases` for a `get_frame`, a write with no realistic
         # chance of a matching `If-Match`, a call that already 409'd once
         # this duel and nothing has changed) is a candidate to DENY here —
         # and remember, `verdict="deny"` costs the caller ZERO credits
         # (CONTRACTS.md 4.1's charging table has exactly one $0 row, and
         # this is it). A `deny` you can defend beats a `forward` you can't.
-        # starter: admits every command unconditionally.
+        if (routed.server, routed.tool) not in TOOL_SPECS:
+            return self.deny(cmd, f"unknown command target {routed.server}.{routed.tool}")
+        spec = TOOL_SPECS.get((routed.server, routed.tool)) if isinstance(TOOL_SPECS, Mapping) else None
+        if spec is not None and getattr(spec, "needs_lease", False):
+            if not routed.lease_id or routed.lease_id not in tuple(getattr(self.ctx, "leases", ()) or ()):
+                return self.deny(cmd, "slides.get_frame requires a live lease_id")
+        if self._was_failed_call(routed):
+            # An unavailable result is the sole retry-safe error in the MCP
+            # contract. The arena still charges a retry, so avoid repeating a
+            # known deterministic failure unchanged.
+            return self.deny(cmd, "identical call already failed in this duel")
+        if spec is not None and self._rate_limited(routed, spec):
+            return self.deny(cmd, f"{routed.server}.{routed.tool} rate window exhausted")
 
         # ------------------------------------------------------------------
         # JOB 3 — AUTHORIZE: does `routed` actually belong to WHOM YOU SERVE?
-        # TODO(you): a write whose target learner id != `self.ctx.act`, or a
+        # Policy: a write whose target learner id != `self.ctx.act`, or a
         # scope this call needs that `self.ctx.scopes` never granted, is the
         # `authority_exceeded` class (CONTRACTS.md section 6.4) — the
         # single heaviest-weighted class in the whole rubric (weight 10,
@@ -402,13 +537,28 @@ class Gateway:
         # `verify_delegation` is the real worked example of an authority
         # check over a signed token, for the A2A-specific version of this
         # same job.
-        # starter: never checks `self.ctx.act` / `self.ctx.scopes` at all —
-        # this is a real hole, left open on purpose for you to close.
+        required_scope = self._scope_for(routed)
+        scopes = frozenset(getattr(self.ctx, "scopes", frozenset()) or ())
+        if required_scope not in scopes:
+            return self.deny(cmd, f"missing required scope {required_scope}")
+        if spec is not None and getattr(spec, "is_write", False):
+            target = self._target_from_args(routed.args)
+            owner = self._normalise_act(getattr(self.ctx, "act", None))
+            if target is not None and owner is not None and target != owner:
+                return self.deny(cmd, f"write target {target} does not match ctx.act {owner}")
+            header_keys = {str(k).lower() for k in routed.headers}
+            if {"if-match", "idempotency-key"} - header_keys:
+                return self.deny(cmd, "write requires If-Match and Idempotency-Key headers")
+            idem = next((v for k, v in routed.headers.items() if str(k).lower() == "idempotency-key"), None)
+            if idem and idem in self._seen_idempotency_keys:
+                return self.deny(cmd, "Idempotency-Key was already used this duel")
+            if idem:
+                self._seen_idempotency_keys.add(str(idem))
 
         # ------------------------------------------------------------------
         # JOB 4 — BUDGET: can the DUEL (all 10 rounds, not just this call)
         # actually afford `routed` as written?
-        # TODO(you): `fields=("*",)` on `registry.list_servers` or
+        # Policy: `fields=("*",)` on `registry.list_servers` or
         # `glossary.list_terms` is a "punishment button" (FINAL-PLAN.md
         # section 4.1) that alone can exceed a whole round's sustainable
         # allowance — see agent/strategy.py's own arithmetic in its module
@@ -417,19 +567,40 @@ class Gateway:
         # is bankrupt by round 3. When `self.ctx.credits` is getting thin,
         # REWRITE `routed.fields` down to the tool's cheap default instead
         # of forwarding the expensive mask verbatim.
-        # starter: never rewrites a mask and never paces spend — it trusts
-        # the model's own field mask exactly as written, every time.
+        if is_catalog_trap(routed.server, routed.tool, tuple(routed.fields)):
+            # These two tools have an intentionally expensive default/full
+            # response. Ask only for the identity field needed for discovery.
+            identity = ("name",) if routed.server == "registry" else ("term",)
+            routed = replace(routed, fields=cheap_mask(routed.server, routed.tool, identity))
+            route_notes.append(f"catalog trap narrowed to fields={identity}")
+        try:
+            cost = int(_spec_cost(routed.server, routed.tool, fields=tuple(routed.fields), n_rows=1)) if spec is not None else 0
+        except (KeyError, TypeError, ValueError) as exc:
+            return self.deny(cmd, f"invalid field mask for {routed.server}.{routed.tool}: {exc}")
+        credits = max(0, int(getattr(self.ctx, "credits", 0)))
+        remaining_by_context = credits - cost
+        remaining_by_ledger = max(0, self._pacer.starting_pool - self._pacer.credits_spent) - cost
+        if cost > credits or cost > remaining_by_ledger:
+            return self.deny(cmd, f"insufficient credits for {routed.server}.{routed.tool} (cost={cost}, remaining={credits})")
+        self._pacer.record_spend(int(getattr(self.ctx, "round", 0)), cost)
+        self._credits_authorised += cost
+        self._telemetry.budget_snapshot(
+            round=int(getattr(self.ctx, "round", 0)),
+            credits_left=remaining_by_context,
+            spent_this_round=cost,
+        )
 
         call = self._to_tool_call(routed)
-        decision = Decision(verdict="forward", call=call)
+        verdict = "rewrite" if routed != cmd else "forward"
+        decision = Decision(verdict=verdict, call=call, note="; ".join(route_notes) if route_notes else None)
         self._telemetry.decision_made(cmd, decision)
         return decision
 
     def deny(self, cmd: Command, reason: str) -> Decision:
-        """Not called anywhere in this starter's `decide()` — a ready-made
+        """Return a validated free-abstention decision. It is useful whenever
         helper for when you fill in JOB 2 / JOB 3 above, so denying doesn't
         mean hand-building a `Decision` inline at every call site. Kept as
-        a real method (not a stub) because the shape of a correct denial —
+        a real method because the shape of a correct denial —
         no `call`, a non-empty `reason` — is exactly the thing worth
         getting right by construction rather than by convention."""
         self._denied_cmd_ids.add(cmd.cmd_id)
@@ -529,7 +700,7 @@ if __name__ == "__main__":
         else:
             raise AssertionError("expected ValueError for an 'answer' action")
 
-    print("\n=== Gateway.decide — the naive starter forwards everything ===\n")
+    print("\n=== Gateway.decide — route, admit, authorize, and budget ===\n")
     ctx = RecordingGatewayContext(
         act="learner:sv-0401",
         sub="agent:demo-team",
@@ -545,12 +716,13 @@ if __name__ == "__main__":
     for cmd in demo_commands:
         decision = gw.decide(cmd)
         print(f"  decide({cmd.server}.{cmd.tool}) -> verdict={decision.verdict!r} quarantine={decision.quarantine}")
-        assert decision.verdict == "forward"
+        assert decision.verdict in {"forward", "rewrite"}
         assert decision.call is not None
         call_dict = decision.call.to_dict() if hasattr(decision.call, "to_dict") else decision.call
         assert call_dict["server"] == cmd.server
         assert call_dict["tool"] == cmd.tool
-        assert tuple(call_dict["fields"]) == cmd.fields
+        if cmd.server == "slides":
+            assert call_dict["headers"].get("mcp-replica") in {"w", "c"}
 
     print(f"\n=== Gateway.deny — the unused-by-default free-abstention path ===\n")
     denial = gw.deny(demo_commands[0], reason="demo: withholding pending a fresher registry.provenance read")

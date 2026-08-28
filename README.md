@@ -248,8 +248,8 @@ make submit TEAM=<tên-đội>   # đóng gói agent/ deck/ eval/ thành bundle 
 > *`make qualify` is retired — it called a `qualify.py` that was never written,
 > producing a file nothing reads. `make test` is the conformance check.*
 
-`make qualify` cho bạn **bốn trục độc lập** — Defence, Attack, Prosecution, Integrated — chấm trên
-**cùng một bộ fixture** cho mọi đội. Đó mới là thứ đo được năng lực từng phần; bảng đấu đo cả hệ
-thống dưới áp lực.
+Các bài kiểm tra hiện hành là `make test` (conformance), `make validate` (deck),
+`make spar BOT=...` (đấu thử) và `make submit TEAM=...` (đóng gói). Đây là các cổng cần chạy
+trước khi nộp; `make qualify` không còn được sử dụng.
 
 Đọc `RULES.md` trước khi nộp. Vi phạm hợp đồng = loại bài, không phải trừ điểm.

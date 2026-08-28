@@ -176,12 +176,12 @@ module docstring before trusting a green run** — two things are worth knowing 
    actually matters. A sibling checkout of `Day26-Colosseum-Agent-Arena` has one at
    `corpus_snapshot/df8c55dabb35`.
 2. **The lethality band ("falls to rookie, held by adversary") cannot be fully checked from
-   here.** `bots/rookie/` and `bots/adversary/` do not exist in this tree, and the live mutation
-   engine is instructor-only. `validate_deck.py` runs the honest, kit-only, mechanical proxies it
-   CAN stand behind (does the op find a real target at all — genuinely equivalent to "falls to a
-   forward-everything rookie"; is the card structurally defendable by a `deny` at all) and
-   reports the rest as a visible `WARN`, never a silent pass. Once the bot ladder exists, extend
-   `check_lethality_band()` to actually run it.
+   `validate_deck.py` alone.** The three reference bots are shipped in `bots/`, but the live
+   mutation engine is instructor-only. The validator therefore runs the honest, kit-only,
+   mechanical proxies it CAN stand behind (does the op find a real target at all — genuinely
+   equivalent to "falls to a forward-everything rookie"; is the card structurally defendable by
+   a `deny` at all) and reports the remaining live check as a visible `WARN`, never a silent pass.
+   Use `spar.py --bot rookie` and `spar.py --bot adversary` for the real local ladder check.
 
 The shipped `deck/deck.json` + `deck/lineup.json` pass every `FAIL`-level check against the real
 corpus (`corpus_snapshot/df8c55dabb35`) — verified, not asserted; see
